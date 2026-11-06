@@ -20,9 +20,9 @@ cfg_select! {
 }
 
 #[cfg(guest_arch = "x86_64")]
-pub use arch::vsm::VsmProbeResult;
+pub use arch::vsm_probe::VsmProbeResult;
 #[cfg(guest_arch = "x86_64")]
-pub use arch::vsm::probe_vtl2;
+pub use arch::vsm_probe::probe_vtl2;
 
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
