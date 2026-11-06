@@ -18,6 +18,9 @@ cfg_select! {
     _ => {}
 }
 
+#[cfg(all(guest_arch = "x86_64", guest_is_native, target_os = "linux"))]
+mod mshv_vtl;
+
 fn main() {
     petri::test_main(|name, requirements| {
         requirements.resolve(
