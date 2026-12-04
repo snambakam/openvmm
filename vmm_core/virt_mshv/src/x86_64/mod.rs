@@ -744,9 +744,33 @@ impl MshvPartition {
                 self.access_state(Vtl::Vtl0).check_reset_all(bsp_vp_info);
             }
         } else {
-            self.access_state(Vtl::Vtl0)
-                .reset_all(bsp_vp_info)
-                .map_err(|e| ErrorInner::ResetState(Box::new(e)))?;
+            let mut state = self.access_state(Vtl::Vtl0);
+            match state.hypercall() {
+                Ok(msrs) => {
+                    let hypercall = hvdef::hypercall::MsrHypercallContents::from(msrs.hypercall);
+                    tracing::info!(
+                        guest_os_id = msrs.guest_os_id,
+                        hypercall_msr = msrs.hypercall,
+                        enabled = hypercall.enable(),
+                        locked = hypercall.locked(),
+                        "hypercall MSRs before fallback reset"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = &err as &dyn std::error::Error,
+                        "failed to read hypercall MSRs before fallback reset"
+                    );
+                }
+            }
+            state.reset_all(bsp_vp_info).map_err(|e| {
+                tracing::error!(
+                    error = &e as &dyn std::error::Error,
+                    "fallback state reset failed because the kernel lacks MSHV_SCRUB_PARTITION; \
+                     run a kernel with partition scrub support"
+                );
+                ErrorInner::ResetState(Box::new(e))
+            })?;
         }
 
         Ok(())

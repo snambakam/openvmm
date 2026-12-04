@@ -493,6 +493,13 @@ impl virt::ResetPartition for MshvPartition {
 
         reset_with_scrub.store(false, Ordering::Release);
         let scrubbed = scrub_partition(vmfd).map_err(ErrorInner::ScrubPartition)?;
+        if !scrubbed {
+            tracing::warn!(
+                "kernel does not support MSHV_SCRUB_PARTITION; falling back to rewriting \
+                 partition state, which can fail for guests that use Hyper-V enlightenments \
+                 (e.g. Windows). Run a kernel with partition scrub support."
+            );
+        }
 
         #[cfg(guest_arch = "x86_64")]
         if inner.caps.nested_virt && !scrubbed {
