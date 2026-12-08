@@ -141,11 +141,18 @@ pub async fn open_vhdx_chain(
             );
         }
 
-        // Open the current file read-only just to read metadata.
-        // The actual read-write open happens later via open_vhdx_chain_explicit.
-        let bf = crate::io::BlockingFile::open(&current_path, true)
+        // Open the current file just to read metadata; the actual read-write
+        // open happens later via open_vhdx_chain_explicit. A writable leaf is
+        // opened for write so a dirty log (e.g. after an unclean VMM exit) can
+        // be replayed instead of failing.
+        let replay_leaf = !read_only && paths.len() == 1;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(replay_leaf)
+            .open(&current_path)
             .with_context(|| format!("failed to open vhdx file: {}", current_path.display()))?;
-        let vhdx = vhdx::VhdxFile::open(bf)
+        let vhdx = vhdx::VhdxFile::open(crate::io::BlockingFile::new(file))
+            .allow_replay(replay_leaf)
             .read_only()
             .await
             .with_context(|| format!("failed to parse vhdx file: {}", current_path.display()))?;
