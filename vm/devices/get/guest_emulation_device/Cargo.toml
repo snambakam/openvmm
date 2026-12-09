@@ -42,7 +42,20 @@ thiserror.workspace = true
 jiff.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
-guid.workspace = true
+guid = { workspace = true, features = ["getrandom"] }
+anyhow.workspace = true
+prost = "0.14"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+crypto = { workspace = true, features = ["native"] }
+tempfile.workspace = true
+openhcl_attestation_protocol.workspace = true
 
 [lints]
 workspace = true

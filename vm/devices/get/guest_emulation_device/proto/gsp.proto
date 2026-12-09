@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package gsp;
+
+service GspProto {
+    rpc GuestStateProtection (GspGrpcRequest) returns (GspGrpcResponse);
+}
+
+message GspGrpcRequest {
+    string vm_id = 1;
+    string vm_name = 2;
+    GspRequestInfo request = 3;
+}
+
+message GspGrpcResponse {
+    GspResponseInfo response = 1;
+}
+
+message GspClear {
+    bytes data = 1;
+}
+
+message GspCipher {
+    bytes data = 1;
+}
+
+message GspRequestInfo {
+    GspClear new_gsp = 1;
+    repeated GspCipher encrypted_gsp = 2; // max 2 entries
+
+    // Bitmap of supported attributes.
+    // [0] StateRefreshRequest, request the guest to clear selected guest state, for reasons like VM identity changed.
+    // [1] SupportsAgentRequired, inform the agent that registry setting requiring agent presence is supported.
+    uint32 supported_status_flags = 3;
+}
+
+message GspResponseInfo {
+    GspCipher encrypted_gsp = 1;
+    repeated GspClear decrypted_gsp = 2; // max 2 entries
+    uint32 response_status_flags = 3;
+}

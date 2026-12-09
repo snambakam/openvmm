@@ -95,6 +95,8 @@ pub mod ged {
         pub no_persistent_secrets: bool,
         /// Test configuration for IGVM Attest message.
         pub igvm_attest_test_config: Option<IgvmAttestTestConfig>,
+        /// Forward attestation and GSP requests to a host-local IGVM agent.
+        pub igvm_agent: Option<IgvmAgentConfig>,
         /// Send the test seed for GspById requests
         pub test_gsp_by_id: bool,
         /// EFI diagnostics log level
@@ -105,6 +107,15 @@ pub mod ged {
         pub enable_hibernation: bool,
         /// SMBIOS identity overrides delivered to the guest firmware.
         pub smbios: smbios_defs::SmbiosConfig,
+    }
+
+    /// Connection and VM identity for the host-local IGVM agent.
+    #[derive(MeshPayload)]
+    pub struct IgvmAgentConfig {
+        /// Loopback IP address and port, without a URL scheme.
+        pub endpoint: String,
+        /// Stable VM identity, shared with the guest's SMBIOS/TPM identity.
+        pub vm_id: guid::Guid,
     }
 
     /// An IPMI SEL notification received from OpenHCL.

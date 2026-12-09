@@ -44,6 +44,8 @@ pub enum Error {
     Power(#[source] ResolveError),
     #[error("failed to resolve vmgs disk")]
     Vmgs(#[source] ResolveError),
+    #[error("failed to configure IGVM agent")]
+    IgvmAgent(#[source] anyhow::Error),
 }
 
 #[async_trait]
@@ -139,7 +141,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, GuestEmulationDeviceHandle>
             None
         };
 
-        let device = GuestEmulationDevice::new(
+        let mut device = GuestEmulationDevice::new(
             crate::GuestConfig {
                 firmware: match resource.firmware {
                     GuestFirmwareConfig::Uefi {
@@ -236,6 +238,10 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, GuestEmulationDeviceHandle>
                 .map(IgvmAgentTestSetting::TestConfig),
             resource.test_gsp_by_id,
         );
+        if let Some(config) = resource.igvm_agent {
+            device.agent_client =
+                Some(crate::igvm_agent::Client::new(config).map_err(Error::IgvmAgent)?);
+        }
         Ok(SimpleDeviceWrapper::new(input.driver_source.simple(), device).into())
     }
 }

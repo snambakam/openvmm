@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package attest;
+
+service AttestProto {
+    rpc Attest (AttestGrpcRequest) returns (AttestGrpcResponse);
+}
+
+message AttestGrpcRequest {
+    string vm_id = 1;
+    string request_id = 2;
+    string vm_name = 3;
+    bytes report_data = 4;
+    bytes agent_data = 5;
+}
+
+message AttestGrpcResponse {
+    // The WinRPC contract limits the caller-provided response buffer to 65,536 bytes.
+    bytes data = 1;
+}

@@ -139,6 +139,12 @@ pub struct NumaDistanceCli {
     pub distance: u8,
 }
 
+fn parse_igvm_agent_endpoint(value: &str) -> anyhow::Result<SocketAddr> {
+    let address: SocketAddr = value.parse()?;
+    anyhow::ensure!(address.ip().is_loopback(), "IGVM agent must be on loopback");
+    Ok(address)
+}
+
 /// OpenVMM virtual machine monitor.
 ///
 /// This is not yet a stable interface and may change radically between
@@ -1013,6 +1019,10 @@ flags:
     /// Use GspById guest state encryption policy with a test seed
     #[clap(long, requires("vmgs"))]
     pub test_gsp_by_id: bool,
+
+    /// Forward OpenHCL attestation and GSP to a loopback IGVM agent (e.g. 127.0.0.1:50013).
+    #[clap(long, requires("vtl2"), conflicts_with("test_gsp_by_id"), value_parser = parse_igvm_agent_endpoint)]
+    pub igvm_agent: Option<SocketAddr>,
 
     /// VGA firmware file
     #[clap(long, requires("pcat"), value_name = "FILE")]
@@ -4261,6 +4271,26 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn igvm_agent_is_opt_in_and_requires_loopback_vtl2() {
+        assert!(Options::try_parse_from(["openvmm"]).unwrap().igvm_agent.is_none());
+        for endpoint in ["127.0.0.1:50013", "[::1]:50013"] {
+            let options = Options::try_parse_from([
+                "openvmm", "--hv", "--vtl2", "--igvm-agent", endpoint,
+            ]).unwrap();
+            assert_eq!(options.igvm_agent.unwrap(), endpoint.parse::<SocketAddr>().unwrap());
+        }
+        for args in [
+            vec!["openvmm", "--igvm-agent", "127.0.0.1:50013"],
+            vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "0.0.0.0:50013"],
+            vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "192.0.2.1:50013"],
+            vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "127.0.0.1:50013",
+                 "--vmgs", "mem:VMGS_DEFAULT", "--test-gsp-by-id"],
+        ] {
+            assert!(Options::try_parse_from(args).is_err());
+        }
+    }
 
     #[test]
     fn vmgs_provision_conditions() {

@@ -11,6 +11,7 @@
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod igvm_agent;
 pub mod resolver;
 
 #[cfg(feature = "test_utilities")]
@@ -114,6 +115,8 @@ enum Error {
     InvalidIgvmAttestRequest,
     #[error("test IGVM agent error")]
     TestIgvmAgent(#[source] test_igvm_agent_lib::Error),
+    #[error("host IGVM agent request failed")]
+    IgvmAgent(#[source] anyhow::Error),
     #[error("failed to write to shared memory")]
     SharedMemoryWriteFailed(#[source] guestmem::GuestMemoryError),
     #[error("SMBIOS field `{0}` cannot be configured over the paravisor GET path")]
@@ -252,6 +255,9 @@ pub struct GuestEmulationDevice {
     #[inspect(skip)]
     igvm_agent: TestIgvmAgent,
 
+    #[inspect(skip)]
+    agent_client: Option<igvm_agent::Client>,
+
     test_gsp_by_id: bool,
 }
 
@@ -292,6 +298,7 @@ impl GuestEmulationDevice {
             last_save_restore_buf_len: 0,
             igvm_agent_setting,
             igvm_agent: TestIgvmAgent::new("openvmm"),
+            agent_client: None,
             test_gsp_by_id,
         }
     }
@@ -647,12 +654,13 @@ impl<T: RingMem + Unpin> GedChannel<T> {
             HostRequests::VMGS_WRITE => self.handle_vmgs_write(state, message_buf).await?,
             HostRequests::VMGS_FLUSH => self.handle_vmgs_flush(state).await?,
             HostRequests::GUEST_STATE_PROTECTION => {
-                self.handle_guest_state_protection(message_buf)?
+                self.handle_guest_state_protection(message_buf, state)
+                    .await?
             }
             HostRequests::GUEST_STATE_PROTECTION_BY_ID => {
                 self.handle_guest_state_protection_by_id(state.test_gsp_by_id)?;
             }
-            HostRequests::IGVM_ATTEST => self.handle_igvm_attest(message_buf, state)?,
+            HostRequests::IGVM_ATTEST => self.handle_igvm_attest(message_buf, state).await?,
             HostRequests::DEVICE_PLATFORM_SETTINGS_V2 => {
                 self.handle_device_platform_settings_v2(state)?
             }
@@ -863,15 +871,20 @@ impl<T: RingMem + Unpin> GedChannel<T> {
         Ok(())
     }
 
-    fn handle_guest_state_protection(&mut self, message_buf: &[u8]) -> Result<(), Error> {
-        let _message = get_protocol::GuestStateProtectionRequest::read_from_prefix(
-            &message_buf.as_bytes()[..size_of::<get_protocol::GuestStateProtectionRequest>()],
-        )
-        .map_err(|_| Error::MessageTooSmall)?
-        .0; // TODO: zerocopy: err (https://github.com/microsoft/openvmm/issues/759)
+    async fn handle_guest_state_protection(
+        &mut self,
+        message_buf: &[u8],
+        state: &mut GuestEmulationDevice,
+    ) -> Result<(), Error> {
+        let message = get_protocol::GuestStateProtectionRequest::read_from_prefix(message_buf)
+            .map_err(|_| Error::MessageTooSmall)?
+            .0; // TODO: zerocopy: err (https://github.com/microsoft/openvmm/issues/759)
 
         let mut response = get_protocol::GuestStateProtectionResponse::new_zeroed();
         response.message_header = HeaderGeneric::new(HostRequests::GUEST_STATE_PROTECTION);
+        if let Some(client) = &state.agent_client {
+            response = client.gsp(&message).await.map_err(Error::IgvmAgent)?;
+        }
 
         self.channel
             .try_send(response.as_bytes())
@@ -906,7 +919,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
 
     /// Stub implementation that simulates the behavior of GED and the host agent.
     /// Used only for test scenarios such as VMM tests.
-    fn handle_igvm_attest(
+    async fn handle_igvm_attest(
         &mut self,
         message_buf: &[u8],
         state: &mut GuestEmulationDevice,
@@ -925,7 +938,11 @@ impl<T: RingMem + Unpin> GedChannel<T> {
             Err(Error::InvalidIgvmAttestRequest)?
         }
 
-        let (response_payload, length) = {
+        let (response_payload, length) = if let Some(client) = &state.agent_client {
+            let payload = client.attest(&request).await.map_err(Error::IgvmAgent)?;
+            let length = payload.len() as u32;
+            (payload, length)
+        } else {
             if let Some(setting) = &state.igvm_agent_setting {
                 state.igvm_agent.install_plan_from_setting(setting);
             }
@@ -937,9 +954,14 @@ impl<T: RingMem + Unpin> GedChannel<T> {
         };
 
         // Write the response payload to the guest's shared memory
-        self.gm
-            .write_at(request.shared_gpa[0], &response_payload)
-            .map_err(Error::SharedMemoryWriteFailed)?;
+        if state.agent_client.is_some() {
+            igvm_agent::write_attestation_response(&self.gm, &request, &response_payload)
+                .map_err(Error::IgvmAgent)?;
+        } else {
+            self.gm
+                .write_at(request.shared_gpa[0], &response_payload)
+                .map_err(Error::SharedMemoryWriteFailed)?;
+        }
 
         let response = get_protocol::IgvmAttestResponse {
             message_header: HeaderGeneric::new(HostRequests::IGVM_ATTEST),

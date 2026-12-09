@@ -1279,6 +1279,7 @@ impl PetriVmConfigSetupCore<'_> {
             enable_ipmi: self.ipmi_enabled,
             no_persistent_secrets: self.tpm_config.as_ref().is_some_and(|c| c.no_persistent_secrets),
             igvm_attest_test_config: None,
+            igvm_agent: None,
             test_gsp_by_id,
             efi_diagnostics_log_level: match efi_diagnostics_log_level {
                 EfiDiagnosticsLogLevel::Default => {

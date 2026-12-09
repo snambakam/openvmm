@@ -1619,6 +1619,8 @@ async fn vm_config_from_command_line(
     let mut vmgs = Some(if let Some(vmgs) = &opt.vmgs {
         let encryption_policy = if opt.test_gsp_by_id {
             GuestStateEncryptionPolicy::GspById(true)
+        } else if opt.igvm_agent.is_some() {
+            GuestStateEncryptionPolicy::GspKey(true)
         } else {
             GuestStateEncryptionPolicy::None(true)
         };
@@ -1725,8 +1727,12 @@ async fn vm_config_from_command_line(
                     enable_battery: opt.battery,
                     enable_ipmi: false,
                     enable_hibernation: opt.hibernation,
-                    no_persistent_secrets: true,
+                    no_persistent_secrets: opt.igvm_agent.is_none(),
                     igvm_attest_test_config: None,
+                    igvm_agent: opt.igvm_agent.map(|endpoint| get_resources::ged::IgvmAgentConfig {
+                        endpoint: endpoint.to_string(),
+                        vm_id: bios_guid,
+                    }),
                     test_gsp_by_id: opt.test_gsp_by_id,
                     efi_diagnostics_log_level: {
                         match uefi_options.diagnostics.unwrap_or_default() {
