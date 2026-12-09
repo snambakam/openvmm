@@ -345,7 +345,42 @@ fn validate_vtl_config(mask: u16, config: &ProtoPartitionConfig<'_>) -> Result<(
         )
         .into());
     }
+    if let Some(vtl2) = config.hv_config.as_ref().and_then(|hv| hv.vtl2.as_ref()) {
+        validate_vtl2_boot(mask, config.processor_topology.vp_count(), vtl2)?;
+    }
     Ok(())
+}
+
+fn validate_vtl2_boot(mask: u16, vp_count: u32, config: &virt::Vtl2Config) -> Result<(), Error> {
+    if mask & VtlId::from(Vtl::Vtl2).mask() == 0 {
+        return Err(ErrorInner::InvalidConfiguration(
+            "OpenHCL boot requires VTL2 in the native VTL mask (use mshv:vtl_mask=5)",
+        )
+        .into());
+    }
+    if vp_count != 1 {
+        return Err(ErrorInner::InvalidConfiguration(
+            "native MSHV OpenHCL bring-up currently requires exactly one processor",
+        )
+        .into());
+    }
+    if config.late_map_vtl0_memory.is_some() {
+        return Err(ErrorInner::InvalidConfiguration(
+            "native MSHV OpenHCL bring-up requires --late-map-vtl0-policy off",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn native_ram_ranges(
+    layout: &vm_topology::memory::MemoryLayout,
+) -> impl Iterator<Item = MemoryRange> + '_ {
+    layout
+        .ram()
+        .iter()
+        .map(|ram| ram.range)
+        .chain(layout.vtl2_range())
 }
 
 fn nonisolated_synthetic_features(vtl_mask: u16) -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -357,6 +392,8 @@ fn nonisolated_synthetic_features(vtl_mask: u16) -> hvdef::HvPartitionSyntheticP
         // The current EXO ABI ties AccessVsm specifically to its VTL1 override.
         .with_access_vsm(vtl_mask & VtlId::from(Vtl::Vtl1).mask() != 0)
         .with_start_virtual_processor(vtl_mask != 1)
+        .with_install_intercept(vtl_mask != 1)
+        .with_management_vtl_synic_support(vtl_mask & VtlId::from(Vtl::Vtl2).mask() != 0)
 }
 
 fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -543,6 +580,17 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
+        let vtl2_boot = self
+            .config
+            .hv_config
+            .as_ref()
+            .is_some_and(|hv| hv.vtl2.is_some());
+        if vtl2_boot && config.vtl0_alias_map.is_some() {
+            return Err(ErrorInner::InvalidConfiguration(
+                "native MSHV OpenHCL bring-up requires --no-alias-map",
+            )
+            .into());
+        }
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
             MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),
@@ -695,6 +743,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             vtl_update_lock: Mutex::new(()),
             vtl_run_lock: RwLock::new(()),
             vtl_configuration_failed: false.into(),
+            vtl2_boot,
         });
         inner.add_snp_vmsa_mapping()?;
 
@@ -2033,11 +2082,8 @@ impl hv1_hypercall::ModifyVtlProtectionMask for MshvHypercallHandler<'_> {
         .map_err(|error| (error, 0))?;
         for page in gpa_pages {
             let is_ram = page.checked_mul(hvdef::HV_PAGE_SIZE).is_some_and(|gpa| {
-                self.partition
-                    .mem_layout
-                    .ram()
-                    .iter()
-                    .any(|ram| ram.range.start() <= gpa && gpa < ram.range.end())
+                native_ram_ranges(&self.partition.mem_layout)
+                    .any(|ram| ram.start() <= gpa && gpa < ram.end())
             });
             if !is_ram {
                 tracelimit::warn_ratelimited!(
@@ -2382,14 +2428,56 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
+    fn native_openhcl_boot_rejects_unsupported_configuration() {
+        let mut config = virt::Vtl2Config {
+            late_map_vtl0_memory: None,
+        };
+        validate_vtl2_boot(5, 1, &config).unwrap();
+        assert!(validate_vtl2_boot(1, 1, &config).is_err());
+        assert!(validate_vtl2_boot(3, 1, &config).is_err());
+        assert!(validate_vtl2_boot(5, 2, &config).is_err());
+        config.late_map_vtl0_memory = Some(virt::LateMapVtl0MemoryConfig {
+            allowed_ranges: virt::LateMapVtl0AllowedRanges::MemoryLayout,
+            policy: virt::LateMapVtl0MemoryPolicy::Halt,
+        });
+        assert!(validate_vtl2_boot(5, 1, &config).is_err());
+    }
+
+    #[test]
+    fn native_protection_ranges_include_private_vtl2_ram_but_not_mmio() {
+        let private = MemoryRange::new(0x160000000..0x180000000);
+        let layout = vm_topology::memory::MemoryLayout::new(
+            0x200000,
+            &[MemoryRange::new(0x200000..0x400000)],
+            &[],
+            &[],
+            Some(private),
+        )
+        .unwrap();
+        let ranges: Vec<_> = native_ram_ranges(&layout).collect();
+        assert_eq!(ranges, [MemoryRange::new(0..0x200000), private]);
+    }
+
+    #[test]
     fn native_vtl_configuration_advertises_required_privileges() {
         let legacy = nonisolated_synthetic_features(1);
         assert!(!legacy.access_vsm());
         assert!(!legacy.start_virtual_processor());
+        assert!(!legacy.install_intercept());
+        assert!(!legacy.management_vtl_synic_support());
 
         let guest_vsm = nonisolated_synthetic_features(3);
         assert!(guest_vsm.access_vsm());
         assert!(guest_vsm.start_virtual_processor());
+        assert!(guest_vsm.install_intercept());
+        assert!(!guest_vsm.management_vtl_synic_support());
+
+        let openhcl = nonisolated_synthetic_features(5);
+        assert!(!openhcl.access_vsm());
+        assert!(openhcl.start_virtual_processor());
+        assert!(openhcl.install_intercept());
+        assert!(openhcl.management_vtl_synic_support());
+        assert_ne!(u64::from(openhcl) & (1 << 48), 0);
 
         let parent_managed = nonisolated_synthetic_features(0x8001);
         assert!(!parent_managed.access_vsm());

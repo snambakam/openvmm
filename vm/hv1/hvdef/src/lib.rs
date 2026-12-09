@@ -344,7 +344,11 @@ pub struct HvPartitionSyntheticProcessorFeatures {
     pub proxy_interrupt_doorbell_support: bool,
     _reserved_z42: bool,
     pub mmio_hypercalls: bool,
-    #[bits(20)]
+    #[bits(4)]
+    _reserved_z44_47: u8,
+    /// Allows EXO guests to install intercepts in their own VTL.
+    pub install_intercept: bool,
+    #[bits(15)]
     _reserved: u64,
 }
 

@@ -348,9 +348,10 @@ Examples:
     )]
     pub smbios: Vec<SmbiosCli>,
 
-    /// enable vtl2 - only supported in WHP and simulated without hypervisor support currently
+    /// enable VTL2 (WHP emulation or experimental native x86-64 MSHV)
     ///
-    /// Currently implies --get.
+    /// Native MSHV bring-up requires one processor, --no-alias-map, and
+    /// --late-map-vtl0-policy off. Currently implies --get.
     #[clap(long, requires("hv"))]
     pub vtl2: bool,
 

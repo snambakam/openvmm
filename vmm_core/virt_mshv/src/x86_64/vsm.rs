@@ -126,9 +126,9 @@ impl MshvPartitionInner {
                 // the parent. No VP can resume until every mapped RAM range is covered.
                 let flags =
                     hvdef::HvMapGpaFlags::from(u32::from(config.default_vtl_protection_mask()));
-                for ram in self.mem_layout.ram() {
-                    let mut pages = (ram.range.start() / hvdef::HV_PAGE_SIZE)
-                        ..(ram.range.end() / hvdef::HV_PAGE_SIZE);
+                for ram in super::native_ram_ranges(&self.mem_layout) {
+                    let mut pages =
+                        (ram.start() / hvdef::HV_PAGE_SIZE)..(ram.end() / hvdef::HV_PAGE_SIZE);
                     loop {
                         let batch: Vec<_> = pages
                             .by_ref()

@@ -625,6 +625,7 @@ impl MshvPartitionInner {
         self.memory.lock().ranges.push(Some(crate::MshvMemoryRange {
             region,
             mapped: false,
+            vtls: 1,
         }));
         Ok(())
     }

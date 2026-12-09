@@ -8,6 +8,7 @@ use crate::MshvPartitionInner;
 use crate::MshvProcessor;
 use crate::MshvVpInner;
 use crate::VcpuFdExt;
+use crate::vtl::VpVtlExt;
 use crate::vtl::VtlId;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
@@ -244,6 +245,29 @@ impl Drop for PageAlignedBuffer {
     }
 }
 
+fn initial_vtl_context(registers: &vp::Registers) -> hvdef::hypercall::InitialVpContextX64 {
+    hvdef::hypercall::InitialVpContextX64 {
+        rip: registers.rip,
+        rsp: registers.rsp,
+        rflags: registers.rflags,
+        cs: registers.cs.into(),
+        ds: registers.ds.into(),
+        es: registers.es.into(),
+        fs: registers.fs.into(),
+        gs: registers.gs.into(),
+        ss: registers.ss.into(),
+        tr: registers.tr.into(),
+        ldtr: registers.ldtr.into(),
+        gdtr: registers.gdtr.into(),
+        idtr: registers.idtr.into(),
+        efer: registers.efer,
+        cr0: registers.cr0,
+        cr3: registers.cr3,
+        cr4: registers.cr4,
+        msr_cr_pat: x86defs::X86X_MSR_DEFAULT_PAT,
+    }
+}
+
 impl AccessVpState for MshvVpStateAccess<'_> {
     type Error = Error;
 
@@ -267,7 +291,31 @@ impl AccessVpState for MshvVpStateAccess<'_> {
     }
 
     fn set_registers(&mut self, value: &vp::Registers) -> Result<(), Self::Error> {
-        self.set_register_state(value)
+        self.validate_vtl()?;
+        let boot_vtl2 = self.partition.vtl2_boot && self.vtl == hvdef::Vtl::Vtl2.into();
+        let enable = boot_vtl2
+            && self
+                .vcpufd
+                .vtl_state()
+                .map_err(ErrorInner::Vtl)?
+                .enabled_vtls
+                & self.vtl.mask()
+                == 0;
+        if enable {
+            self.vcpufd
+                .enable_vtl(self.vtl, &initial_vtl_context(value))
+                .map_err(ErrorInner::Vtl)?;
+        }
+        self.set_register_state(value)?;
+        if enable {
+            self.vcpufd.switch_vtl(self.vtl).map_err(ErrorInner::Vtl)?;
+            tracing::info!(
+                rip = value.rip,
+                cr3 = value.cr3,
+                "prepared native VTL2 boot"
+            );
+        }
+        Ok(())
     }
 
     fn activity(&mut self) -> Result<vp::Activity, Self::Error> {
@@ -496,7 +544,34 @@ impl AccessVpState for MshvVpStateAccess<'_> {
 #[cfg(test)]
 mod tests {
     use super::PageAlignedBuffer;
+    use super::initial_vtl_context;
     use test_with_tracing::test;
+
+    #[test]
+    fn vtl_enable_context_uses_loader_registers() {
+        let registers = virt::x86::vp::Registers {
+            rip: 0x400000,
+            rsp: 0x600000,
+            cr0: 0x80010033,
+            cr3: 0x800000,
+            cr4: x86defs::X64_CR4_PAE,
+            efer: 0x500,
+            rflags: 2,
+            cs: virt::x86::SegmentRegister {
+                base: 0x100000,
+                limit: 0xffffffff,
+                selector: 8,
+                attributes: 0xa09b,
+            },
+            ..Default::default()
+        };
+        let context = initial_vtl_context(&registers);
+        assert_eq!(context.rip, registers.rip);
+        assert_eq!(context.rsp, registers.rsp);
+        assert_eq!(context.cr3, registers.cr3);
+        assert_eq!(context.efer, registers.efer);
+        assert_eq!(context.cs, registers.cs.into());
+    }
 
     #[test]
     fn test_page_aligned_buffer() {

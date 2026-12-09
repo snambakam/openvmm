@@ -23,6 +23,8 @@ cfg_select! {
 pub use arch::vsm_probe::VsmProbeResult;
 #[cfg(guest_arch = "x86_64")]
 pub use arch::vsm_probe::probe_vtl2;
+#[cfg(guest_arch = "x86_64")]
+use vtl::PartitionVtlExt as _;
 
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
@@ -159,7 +161,7 @@ impl From<std::fs::File> for LinuxMshv {
 impl<'a> MshvProtoPartition<'a> {
     /// Performs the post-init partition setup common to both architectures:
     /// creates VPs, BSP, installs intercepts, sets up the signal handler,
-    /// and checks for unsupported VTL2 configuration.
+    /// and checks architecture-specific VTL2 support.
     fn new(config: ProtoPartitionConfig<'a>, vmfd: VmFd, vtl_mask: u16) -> Result<Self, Error> {
         if config.processor_topology.vp_count() > u8::MAX as u32 {
             return Err(ErrorInner::TooManyVps(config.processor_topology.vp_count()).into());
@@ -240,8 +242,17 @@ impl<'a> MshvProtoPartition<'a> {
         });
 
         if let Some(hv_config) = &config.hv_config {
+            #[cfg(guest_arch = "aarch64")]
             if hv_config.vtl2.is_some() {
                 return Err(ErrorInner::Vtl2BootNotSupported.into());
+            }
+            #[cfg(guest_arch = "x86_64")]
+            if hv_config.vtl2.is_some() {
+                vmfd.enable_vtl(
+                    Vtl::Vtl2.into(),
+                    hvdef::hypercall::EnablePartitionVtlFlags::new(),
+                )
+                .map_err(ErrorInner::Vtl)?;
             }
         }
 
@@ -403,6 +414,8 @@ struct MshvPartitionInner {
     vtl_run_lock: RwLock<()>,
     #[cfg(guest_arch = "x86_64")]
     vtl_configuration_failed: AtomicBool,
+    #[cfg(guest_arch = "x86_64")]
+    vtl2_boot: bool,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -546,6 +559,8 @@ impl virt::ResetPartition for MshvPartition {
                 vtl_run_lock: _,
             #[cfg(guest_arch = "x86_64")]
                 vtl_configuration_failed: _,
+            #[cfg(guest_arch = "x86_64")]
+                vtl2_boot: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
@@ -1149,7 +1164,8 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to commit native VTL registers before state access")]
     VtlStateFlush(#[source] Arc<KernelError>),
-    #[error("OpenHCL/VTL2 boot is not supported by MSHV; native VTL management is separate")]
+    #[cfg(guest_arch = "aarch64")]
+    #[error("OpenHCL/VTL2 boot is not supported by MSHV on aarch64")]
     Vtl2BootNotSupported,
     #[error("isolation not supported")]
     IsolationNotSupported,
@@ -1349,10 +1365,108 @@ struct MshvMemoryRangeState {
 struct MshvMemoryRange {
     region: mshv_user_mem_region,
     mapped: bool,
+    vtls: u8,
+}
+
+impl MshvMemoryRangeState {
+    fn map(
+        &mut self,
+        region: mshv_user_mem_region,
+        vtl: Vtl,
+        map: impl FnOnce() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let owner = 1 << vtl as u8;
+        let end = region
+            .guest_pfn
+            .checked_add(region.size >> HV_PAGE_SHIFT)
+            .ok_or_else(|| anyhow::anyhow!("memory mapping overflows GPA space"))?;
+        for range in self.ranges.iter_mut().flatten() {
+            if range.region == region && range.vtls | owner != 1 {
+                range.vtls |= owner;
+                return Ok(());
+            }
+            if range.vtls & !owner != 0 {
+                let old_end = range.region.guest_pfn + (range.region.size >> HV_PAGE_SHIFT);
+                anyhow::ensure!(
+                    (end <= range.region.guest_pfn || old_end <= region.guest_pfn)
+                        && range.region.userspace_addr != region.userspace_addr,
+                    "cannot replace a memory mapping shared with another VTL"
+                );
+            }
+        }
+        let slot = self
+            .ranges
+            .iter()
+            .position(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|range| range.region.userspace_addr == region.userspace_addr)
+            })
+            .or_else(|| self.ranges.iter().position(Option::is_none));
+        let range = MshvMemoryRange {
+            region,
+            mapped: map()?,
+            vtls: owner,
+        };
+        if let Some(slot) = slot {
+            self.ranges[slot] = Some(range);
+        } else {
+            self.ranges.push(Some(range));
+        }
+        Ok(())
+    }
+
+    fn unmap(
+        &mut self,
+        addr: u64,
+        size: u64,
+        vtl: Vtl,
+        mut unmap: impl FnMut(mshv_user_mem_region) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let owner = 1 << vtl as u8;
+        let start = addr >> HV_PAGE_SHIFT;
+        let end = addr
+            .checked_add(size)
+            .ok_or_else(|| anyhow::anyhow!("unmap range overflows the guest address space"))?
+            >> HV_PAGE_SHIFT;
+        for range in self.ranges.iter().flatten().filter(|r| r.vtls & owner != 0) {
+            let region_start = range.region.guest_pfn;
+            let region_end = region_start
+                .checked_add(range.region.size >> HV_PAGE_SHIFT)
+                .ok_or_else(|| anyhow::anyhow!("tracked memory region overflows GPA space"))?;
+            anyhow::ensure!(
+                (start <= region_start && region_end <= end)
+                    || region_end <= start
+                    || end <= region_start,
+                "unmap range partially overlaps a tracked memory region"
+            );
+        }
+        for entry in &mut self.ranges {
+            let Some(range) = entry else {
+                continue;
+            };
+            let region_end = range.region.guest_pfn + (range.region.size >> HV_PAGE_SHIFT);
+            if range.vtls & owner != 0 && start <= range.region.guest_pfn && region_end <= end {
+                if range.vtls == owner {
+                    if range.mapped {
+                        unmap(range.region)?;
+                    }
+                    *entry = None;
+                } else {
+                    range.vtls &= !owner;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl virt::PartitionMemoryMapper for MshvPartition {
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
+        #[cfg(guest_arch = "x86_64")]
+        if vtl == Vtl::Vtl2 && self.inner.vtl2_boot {
+            return Arc::new(MshvVtlMemoryMap(self.inner.clone(), vtl));
+        }
         assert_eq!(vtl, Vtl::Vtl0);
         self.inner.clone()
     }
@@ -1363,6 +1477,30 @@ impl virt::PartitionMemoryMapper for MshvPartition {
             return Some(self.inner.clone());
         }
         None
+    }
+}
+
+#[cfg(guest_arch = "x86_64")]
+struct MshvVtlMemoryMap(Arc<MshvPartitionInner>, Vtl);
+
+#[cfg(guest_arch = "x86_64")]
+impl virt::PartitionMemoryMap for MshvVtlMemoryMap {
+    unsafe fn map_range(
+        &self,
+        data: *mut u8,
+        size: usize,
+        addr: u64,
+        writable: bool,
+        exec: bool,
+    ) -> anyhow::Result<()> {
+        self.0.map_range_vtl(
+            MshvPartitionInner::user_mem_region(data, size, addr, writable, exec),
+            self.1,
+        )
+    }
+
+    fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+        self.0.unmap_range_vtl(addr, size, self.1)
     }
 }
 
@@ -1393,27 +1531,38 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
         writable: bool,
         exec: bool,
     ) -> anyhow::Result<()> {
-        let mut state = self.memory.lock();
+        self.map_range_vtl(
+            Self::user_mem_region(data, size, addr, writable, exec),
+            Vtl::Vtl0,
+        )
+    }
 
-        // Memory slots cannot be resized but can be moved within the guest
-        // address space. Find the existing slot if there is one.
-        let mut slot_to_use = None;
-        for (slot, range) in state.ranges.iter_mut().enumerate() {
-            match range {
-                Some(range) if range.region.userspace_addr == data as u64 => {
-                    slot_to_use = Some(slot);
-                    break;
-                }
-                Some(_) => (),
-                None => slot_to_use = Some(slot),
-            }
-        }
-        if slot_to_use.is_none() {
-            slot_to_use = Some(state.ranges.len());
-            state.ranges.push(None);
-        }
-        let slot_to_use = slot_to_use.unwrap();
+    fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+        self.unmap_range_vtl(addr, size, Vtl::Vtl0)
+    }
+}
 
+impl MshvPartitionInner {
+    fn map_range_vtl(&self, mem_region: mshv_user_mem_region, vtl: Vtl) -> anyhow::Result<()> {
+        let _span = tracing::info_span!(
+            "mshv map user memory",
+            guest_pfn = mem_region.guest_pfn,
+            size = mem_region.size,
+            flags = mem_region.flags,
+        )
+        .entered();
+        self.memory.lock().map(mem_region, vtl, || {
+            self.isolation.map_user_memory(&self.vmfd, mem_region)
+        })
+    }
+
+    fn user_mem_region(
+        data: *mut u8,
+        size: usize,
+        addr: u64,
+        writable: bool,
+        exec: bool,
+    ) -> mshv_user_mem_region {
         let mut flags = 0;
         if writable {
             flags |= set_bits!(u8, MSHV_SET_MEM_BIT_WRITABLE);
@@ -1421,74 +1570,20 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
         if exec {
             flags |= set_bits!(u8, MSHV_SET_MEM_BIT_EXECUTABLE);
         }
-        let mem_region = mshv_user_mem_region {
+        mshv_user_mem_region {
             size: size as u64,
             guest_pfn: addr >> HV_PAGE_SHIFT,
             userspace_addr: data as u64,
             flags,
             rsvd: [0; 7],
-        };
-
-        let _span = tracing::info_span!(
-            "mshv map user memory",
-            guest_pfn = mem_region.guest_pfn,
-            size = mem_region.size,
-            writable,
-            exec,
-        )
-        .entered();
-        let mapped = self.isolation.map_user_memory(&self.vmfd, mem_region)?;
-        state.ranges[slot_to_use] = Some(MshvMemoryRange {
-            region: mem_region,
-            mapped,
-        });
-        Ok(())
+        }
     }
 
-    fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
-        let unmap_start = addr >> HV_PAGE_SHIFT;
-        let unmap_end = addr
-            .checked_add(size)
-            .ok_or_else(|| anyhow::anyhow!("unmap range overflows the guest address space"))?
-            >> HV_PAGE_SHIFT;
-        let mut state = self.memory.lock();
-        for range in state.ranges.iter().flatten() {
-            let region_start = range.region.guest_pfn;
-            let region_end = region_start
-                .checked_add(range.region.size >> HV_PAGE_SHIFT)
-                .ok_or_else(|| anyhow::anyhow!("tracked memory region overflows GPA space"))?;
-            anyhow::ensure!(
-                (unmap_start <= region_start && region_end <= unmap_end)
-                    || region_end <= unmap_start
-                    || unmap_end <= region_start,
-                "unmap range partially overlaps a tracked memory region"
-            );
-        }
-
-        for entry in &mut state.ranges {
-            let Some(range) = entry.as_ref() else {
-                continue;
-            };
-            let region = &range.region;
-            let region_start = region.guest_pfn;
-            let region_end = region_start
-                .checked_add(region.size >> HV_PAGE_SHIFT)
-                .ok_or_else(|| anyhow::anyhow!("tracked memory region overflows GPA space"))?;
-            if unmap_start <= region_start && region_end <= unmap_end {
-                // Region is fully contained in the unmap range.
-                let _span = tracing::info_span!(
-                    "mshv unmap user memory",
-                    guest_pfn = region.guest_pfn,
-                    size = region.size,
-                )
-                .entered();
-                if range.mapped {
-                    self.vmfd.unmap_user_memory(*region)?;
-                }
-                *entry = None;
-            }
-        }
-        Ok(())
+    fn unmap_range_vtl(&self, addr: u64, size: u64, vtl: Vtl) -> anyhow::Result<()> {
+        self.memory.lock().unmap(addr, size, vtl, |region| {
+            self.vmfd.unmap_user_memory(region)?;
+            Ok(())
+        })
     }
 }
 
@@ -1723,6 +1818,92 @@ mod tests {
     use test_with_tracing::test;
     use virt::NeedsYield;
     use zerocopy::IntoBytes;
+
+    #[test]
+    fn shared_vtl_memory_is_mapped_once_and_retained_until_last_unmap() {
+        let mut state = MshvMemoryRangeState::default();
+        let region = mshv_user_mem_region {
+            guest_pfn: 2,
+            userspace_addr: 0x10000,
+            size: 0x2000,
+            ..Default::default()
+        };
+        let mut maps = 0;
+        for vtl in [Vtl::Vtl0, Vtl::Vtl2] {
+            state
+                .map(region, vtl, || {
+                    maps += 1;
+                    Ok(true)
+                })
+                .unwrap();
+        }
+        assert_eq!(maps, 1);
+        state
+            .unmap(0x2000, 0x2000, Vtl::Vtl0, |_| {
+                panic!("VTL2 still owns this mapping")
+            })
+            .unwrap();
+        let error = state
+            .map(
+                mshv_user_mem_region {
+                    userspace_addr: 0x20000,
+                    ..region
+                },
+                Vtl::Vtl0,
+                || panic!("conflicting backing must not reach the kernel"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("shared with another VTL"));
+        assert!(
+            state
+                .unmap(0x2000, 0x2000, Vtl::Vtl2, |_| {
+                    anyhow::bail!("kernel unmap failed")
+                })
+                .is_err()
+        );
+        let mut unmaps = 0;
+        state
+            .unmap(0x2000, 0x2000, Vtl::Vtl2, |value| {
+                assert_eq!(value, region);
+                unmaps += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(unmaps, 1);
+        assert!(state.ranges.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn failed_memory_map_does_not_publish_a_mapping() {
+        let mut state = MshvMemoryRangeState::default();
+        assert!(
+            state
+                .map(mshv_user_mem_region::default(), Vtl::Vtl2, || {
+                    anyhow::bail!("kernel map failed")
+                })
+                .is_err()
+        );
+        assert!(state.ranges.is_empty());
+    }
+
+    #[test]
+    fn legacy_memory_remap_still_checks_the_backend() {
+        let mut state = MshvMemoryRangeState::default();
+        let region = mshv_user_mem_region {
+            size: 0x1000,
+            userspace_addr: 0x10000,
+            ..Default::default()
+        };
+        state.map(region, Vtl::Vtl0, || Ok(false)).unwrap();
+        assert!(
+            state
+                .map(region, Vtl::Vtl0, || {
+                    anyhow::bail!("mapping is not allowed in the current launch state")
+                })
+                .is_err()
+        );
+        assert!(!state.ranges[0].unwrap().mapped);
+    }
 
     struct TestCpuIo {
         error: RefCell<Option<Box<dyn std::error::Error + Send + Sync>>>,
