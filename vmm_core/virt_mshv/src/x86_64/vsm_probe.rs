@@ -1,19 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::vtl::{PartitionVtlExt, VpVtlExt, VtlId};
 use anyhow::Context;
 use headervec::HeaderVec;
-use hvdef::HvPartitionPrivilege;
 use hvdef::HvPartitionPropertyCode;
 use hvdef::HvRegisterValue;
 use hvdef::HvRegisterVsmPartitionStatus;
-use hvdef::HvRegisterVsmVpStatus;
 use hvdef::HvX64RegisterName;
 use hvdef::HypercallCode;
 use hvdef::Vtl;
-use hvdef::hypercall::EnablePartitionVtl;
 use hvdef::hypercall::EnablePartitionVtlFlags;
-use hvdef::hypercall::EnableVpVtlX64;
 use hvdef::hypercall::GetSetVpRegisters;
 use hvdef::hypercall::InitialVpContextX64;
 use mshv_bindings::mshv_root_hvcall;
@@ -32,9 +29,10 @@ pub struct VsmProbeResult {
     pub bsp_enabled_vtls: u16,
 }
 
-fn partition_vtl_input(vtl: Vtl) -> anyhow::Result<EnablePartitionVtl> {
+#[cfg(test)]
+fn partition_vtl_input(vtl: Vtl) -> anyhow::Result<hvdef::hypercall::EnablePartitionVtl> {
     anyhow::ensure!(vtl != Vtl::Vtl0, "VTL0 is already enabled");
-    Ok(EnablePartitionVtl {
+    Ok(hvdef::hypercall::EnablePartitionVtl {
         partition_id: 0,
         target_vtl: vtl as u8,
         flags: EnablePartitionVtlFlags::new(),
@@ -43,48 +41,20 @@ fn partition_vtl_input(vtl: Vtl) -> anyhow::Result<EnablePartitionVtl> {
     })
 }
 
-fn enable_partition_vtl(vmfd: &VmFd, vtl: Vtl) -> anyhow::Result<()> {
-    let input = partition_vtl_input(vtl)?;
-    let mut args = mshv_root_hvcall {
-        code: HypercallCode::HvCallEnablePartitionVtl.0,
-        in_sz: size_of::<EnablePartitionVtl>() as u16,
-        in_ptr: std::ptr::addr_of!(input) as u64,
-        ..Default::default()
-    };
-    vmfd.hvcall(&mut args).map_err(crate::KernelError::from)?;
-    Ok(())
-}
-
+#[cfg(test)]
 fn vp_vtl_input(
     vp_index: u32,
     vtl: Vtl,
     context: InitialVpContextX64,
-) -> anyhow::Result<EnableVpVtlX64> {
+) -> anyhow::Result<hvdef::hypercall::EnableVpVtlX64> {
     anyhow::ensure!(vtl != Vtl::Vtl0, "VTL0 is already enabled");
-    Ok(EnableVpVtlX64 {
+    Ok(hvdef::hypercall::EnableVpVtlX64 {
         partition_id: 0,
         vp_index,
         target_vtl: vtl as u8,
         reserved: [0; 3],
         vp_vtl_context: context,
     })
-}
-
-fn enable_vp_vtl(
-    vmfd: &VmFd,
-    vp_index: u32,
-    vtl: Vtl,
-    context: InitialVpContextX64,
-) -> anyhow::Result<()> {
-    let input = vp_vtl_input(vp_index, vtl, context)?;
-    let mut args = mshv_root_hvcall {
-        code: HypercallCode::HvCallEnableVpVtl.0,
-        in_sz: size_of::<EnableVpVtlX64>() as u16,
-        in_ptr: std::ptr::addr_of!(input) as u64,
-        ..Default::default()
-    };
-    vmfd.hvcall(&mut args).map_err(crate::KernelError::from)?;
-    Ok(())
 }
 
 fn register_input(vp_index: u32, vtl: Vtl) -> GetSetVpRegisters {
@@ -121,6 +91,11 @@ fn reset_context() -> InitialVpContextX64 {
             attributes: 0x8b,
             ..FromZeros::new_zeroed()
         },
+        ldtr: hvdef::HvX64SegmentRegister {
+            limit: 0xffff,
+            attributes: 0x82,
+            ..FromZeros::new_zeroed()
+        },
         idtr: hvdef::HvX64TableRegister {
             limit: 0xffff,
             ..FromZeros::new_zeroed()
@@ -132,6 +107,42 @@ fn reset_context() -> InitialVpContextX64 {
         cr0: 0x60000010,
         msr_cr_pat: 0x0007040600070406,
         ..FromZeros::new_zeroed()
+    }
+}
+
+fn long_mode_context() -> InitialVpContextX64 {
+    let data_segment = hvdef::HvX64SegmentRegister {
+        limit: 0xffffffff,
+        selector: 0x10,
+        attributes: 0xc093,
+        ..FromZeros::new_zeroed()
+    };
+    InitialVpContextX64 {
+        rip: 0x1000,
+        rsp: 0x1ffff0,
+        rflags: 2,
+        cs: hvdef::HvX64SegmentRegister {
+            limit: 0xffffffff,
+            selector: 8,
+            attributes: 0xa09b,
+            ..FromZeros::new_zeroed()
+        },
+        ds: data_segment,
+        es: data_segment,
+        fs: data_segment,
+        gs: data_segment,
+        ss: data_segment,
+        tr: hvdef::HvX64SegmentRegister {
+            limit: 0x67,
+            selector: 0x18,
+            attributes: 0x8b,
+            ..FromZeros::new_zeroed()
+        },
+        efer: 0x500,
+        cr0: 0x80010033,
+        cr3: 0x3000,
+        cr4: x86defs::X64_CR4_PAE,
+        ..reset_context()
     }
 }
 
@@ -161,58 +172,68 @@ fn get_register(
 /// Probes native VTL2 enablement without running guest code or changing the host VTL.
 /// Requires the VSM-enabled MSHV driver and permission to open /dev/mshv.
 pub fn probe_vtl2() -> anyhow::Result<VsmProbeResult> {
+    probe_vtl(Vtl::Vtl2, &long_mode_context())
+}
+
+fn probe_vtl(vtl: Vtl, context: &InitialVpContextX64) -> anyhow::Result<VsmProbeResult> {
+    let vtl = VtlId::from(vtl);
+    let mask = VtlId::BASE.mask() | vtl.mask();
     let mshv = Mshv::new().context("open /dev/mshv for the VTL2 probe")?;
-    let args =
-        super::partition_create_args(&virt::ProtoPartitionIsolation::None, Default::default())?;
+    let args = super::partition_create_args(
+        &virt::ProtoPartitionIsolation::None,
+        super::PartitionCreateOptions {
+            vtl_mask: mask,
+            ..Default::default()
+        },
+    )?;
     let vmfd = crate::create_vm_with_retry(&mshv, &args)?;
     vmfd.set_partition_property(
         HvPartitionPropertyCode::SyntheticProcFeatures.0,
-        u64::from(crate::common_synthetic_features()),
+        u64::from(super::nonisolated_synthetic_features(mask)),
     )
     .context("set synthetic features for the VTL2 probe")?;
-    let privileges = vmfd
-        .get_partition_property(HvPartitionPropertyCode::PrivilegeFlags.0)
-        .context("read child partition privileges")?;
-    vmfd.set_partition_property(
-        HvPartitionPropertyCode::PrivilegeFlags.0,
-        HvPartitionPrivilege::from(privileges)
-            .with_access_vsm(true)
-            .into(),
-    )
-    .context("grant VSM access to the child partition")?;
     vmfd.initialize()
         .context("initialize the VTL2 probe partition")?;
-    let _bsp = vmfd.create_vcpu(0).context("create the VTL2 probe BSP")?;
-    enable_partition_vtl(&vmfd, Vtl::Vtl2).context("enable child partition VTL2")?;
+    let initial = vmfd
+        .vtl_state()
+        .context("query initial partition VTL state")?;
+    anyhow::ensure!(
+        initial.supported_vtls == mask && initial.enabled_vtls == VtlId::BASE.mask(),
+        "unexpected initial partition VTL state: {initial:?}"
+    );
+    let bsp = vmfd.create_vcpu(0).context("create the VTL2 probe BSP")?;
+    vmfd.enable_vtl(vtl, EnablePartitionVtlFlags::new())
+        .context("enable child partition VTL2 through MSHV")?;
+    let partition = vmfd
+        .vtl_state()
+        .context("query enabled partition VTL state")?;
+    anyhow::ensure!(
+        partition.supported_vtls == mask && partition.enabled_vtls == mask,
+        "unexpected enabled partition VTL state: {partition:?}"
+    );
     let status = HvRegisterVsmPartitionStatus::from(
         get_register(&vmfd, 0, Vtl::Vtl0, HvX64RegisterName::VsmPartitionStatus)
             .context("read VSM partition status")?
             .as_u64(),
     );
+    bsp.enable_vtl(vtl, context)
+        .context("enable secure BSP VTL through MSHV")?;
+    let vp = bsp.vtl_state().context("query enabled BSP VTL state")?;
     anyhow::ensure!(
-        status.enabled_vtl_set() & (1 << Vtl::Vtl2 as u8) != 0,
-        "Hyper-V did not report VTL2 enabled"
-    );
-    enable_vp_vtl(&vmfd, 0, Vtl::Vtl2, reset_context()).context("enable BSP VTL2")?;
-    let vp_status = HvRegisterVsmVpStatus::from(
-        get_register(&vmfd, 0, Vtl::Vtl0, HvX64RegisterName::VsmVpStatus)
-            .context("read BSP VSM status")?
-            .as_u64(),
-    );
-    anyhow::ensure!(
-        vp_status.enabled_vtl_set() & (1 << Vtl::Vtl2 as u8) != 0,
-        "Hyper-V did not report BSP VTL2 enabled"
+        vp.enabled_vtls == mask,
+        "unexpected enabled BSP VTL state: {vp:?}"
     );
     Ok(VsmProbeResult {
-        enabled_vtls: status.enabled_vtl_set(),
+        enabled_vtls: partition.enabled_vtls,
         maximum_vtl: status.maximum_vtl(),
-        bsp_enabled_vtls: vp_status.enabled_vtl_set(),
+        bsp_enabled_vtls: vp.enabled_vtls,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hvdef::hypercall::{EnablePartitionVtl, EnableVpVtlX64};
 
     #[test]
     fn vsm_enablement_layouts_match_kernel() {
@@ -262,13 +283,19 @@ mod tests {
     }
 
     #[test]
-    fn vsm_probe_context_is_real_mode_reset() {
-        let context = reset_context();
-        assert_eq!(context.cs.base + context.rip, 0xfffffff0);
-        assert_eq!(context.cs.selector, 0xf000);
-        assert_eq!(context.cr0 & 1, 0);
+    fn vsm_probe_context_is_long_mode() {
+        let context = long_mode_context();
+        assert_eq!(context.cs.base + context.rip, 0x1000);
+        assert_eq!(context.cs.attributes & 0x6000, 0x2000);
+        assert_eq!(
+            context.cr0 & (x86defs::X64_CR0_PE | x86defs::X64_CR0_PG),
+            x86defs::X64_CR0_PE | x86defs::X64_CR0_PG
+        );
+        assert_eq!(context.cr4 & x86defs::X64_CR4_PAE, x86defs::X64_CR4_PAE);
         assert_eq!(context.rflags, 2);
-        assert_eq!(context.efer, 0);
+        assert_eq!(context.efer, x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA);
+        assert_eq!(context.ldtr.attributes, 0x82);
+        assert_eq!(context.ldtr.limit, 0xffff);
     }
 
     #[test]
@@ -353,5 +380,44 @@ mod tests {
     fn vsm_native_vtl2_probe() {
         let result = probe_vtl2().expect("native child-partition VTL2 probe failed");
         println!("{result:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a VSM-enabled MSHV host and access to /dev/mshv"]
+    fn vsm_native_vtl_context_diagnostics() {
+        let long_mode = long_mode_context();
+        let protected = InitialVpContextX64 {
+            cs: hvdef::HvX64SegmentRegister {
+                attributes: 0xc09b,
+                ..long_mode.cs
+            },
+            efer: 0,
+            cr0: 0x10033,
+            cr3: 0,
+            cr4: 0,
+            ..long_mode
+        };
+        let mut long_mode_failures = Vec::new();
+        for vtl in [Vtl::Vtl1, Vtl::Vtl2] {
+            for (name, context) in [
+                ("reset", reset_context()),
+                ("protected", protected),
+                ("long-mode", long_mode),
+            ] {
+                match probe_vtl(vtl, &context) {
+                    Ok(result) => println!("{vtl:?} {name}: {result:?}"),
+                    Err(error) => {
+                        println!("{vtl:?} {name}: {error:#}");
+                        if name == "long-mode" {
+                            long_mode_failures.push(vtl);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            long_mode_failures.is_empty(),
+            "long-mode enablement failed for {long_mode_failures:?}"
+        );
     }
 }
