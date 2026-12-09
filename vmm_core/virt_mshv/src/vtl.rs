@@ -76,6 +76,31 @@ impl From<hvdef::Vtl> for VtlId {
     }
 }
 
+pub(crate) fn direct_synic_target(
+    partition_id: u64,
+    vp_index: u32,
+    caller_vp: u32,
+    caller_vtl: VtlId,
+    target_vtl: hvdef::Vtl,
+    supported_vtls: u16,
+    sint: u8,
+) -> Result<(), HvError> {
+    if caller_vtl != VtlId::from(hvdef::Vtl::Vtl2) {
+        return Err(HvError::OperationDenied);
+    }
+    if partition_id != hvdef::HV_PARTITION_ID_SELF {
+        return Err(HvError::InvalidPartitionId);
+    }
+    if vp_index != hvdef::HV_VP_INDEX_SELF && vp_index != caller_vp {
+        return Err(HvError::InvalidVpIndex);
+    }
+    if supported_vtls & VtlId::from(target_vtl).mask() == 0 || usize::from(sint) >= hvdef::NUM_SINTS
+    {
+        return Err(HvError::InvalidParameter);
+    }
+    Ok(())
+}
+
 pub(crate) fn vsm_config_target(
     partition_id: u64,
     vp_index: u32,
@@ -905,6 +930,61 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use zerocopy::FromBytes;
+
+    #[test]
+    fn direct_synic_requires_management_vtl_and_local_target() {
+        let validate = |partition, vp, caller, target, sint| {
+            direct_synic_target(partition, vp, 7, VtlId::from(caller), target, 5, sint)
+        };
+        for vp in [7, hvdef::HV_VP_INDEX_SELF] {
+            for target in [hvdef::Vtl::Vtl0, hvdef::Vtl::Vtl2] {
+                assert_eq!(
+                    validate(hvdef::HV_PARTITION_ID_SELF, vp, hvdef::Vtl::Vtl2, target, 2),
+                    Ok(())
+                );
+            }
+        }
+        for caller in [hvdef::Vtl::Vtl0, hvdef::Vtl::Vtl1] {
+            assert_eq!(
+                validate(hvdef::HV_PARTITION_ID_SELF, 7, caller, hvdef::Vtl::Vtl0, 2),
+                Err(HvError::OperationDenied)
+            );
+        }
+        assert_eq!(
+            validate(0, 7, hvdef::Vtl::Vtl2, hvdef::Vtl::Vtl0, 2),
+            Err(HvError::InvalidPartitionId)
+        );
+        assert_eq!(
+            validate(
+                hvdef::HV_PARTITION_ID_SELF,
+                6,
+                hvdef::Vtl::Vtl2,
+                hvdef::Vtl::Vtl0,
+                2
+            ),
+            Err(HvError::InvalidVpIndex)
+        );
+        assert_eq!(
+            validate(
+                hvdef::HV_PARTITION_ID_SELF,
+                7,
+                hvdef::Vtl::Vtl2,
+                hvdef::Vtl::Vtl1,
+                2
+            ),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            validate(
+                hvdef::HV_PARTITION_ID_SELF,
+                7,
+                hvdef::Vtl::Vtl2,
+                hvdef::Vtl::Vtl0,
+                16
+            ),
+            Err(HvError::InvalidParameter)
+        );
+    }
 
     #[test]
     fn validates_native_translation_authority_and_lock_target() {

@@ -394,6 +394,8 @@ fn nonisolated_synthetic_features(vtl_mask: u16) -> hvdef::HvPartitionSyntheticP
         .with_start_virtual_processor(vtl_mask != 1)
         .with_install_intercept(vtl_mask != 1)
         .with_management_vtl_synic_support(vtl_mask & VtlId::from(Vtl::Vtl2).mask() != 0)
+        // Native dispatch must reach VTL2's unknown-SynIC-connection intercept.
+        .with_post_messages(vtl_mask & VtlId::from(Vtl::Vtl2).mask() != 0)
 }
 
 fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -1326,7 +1328,6 @@ impl MshvProcessor<'_> {
                 .map_err(|error| dev.fatal_error(Box::new(error)))?;
             }
             HvMessageType::HvMessageTypeHypercallIntercept => {
-                tracing::trace!("HYPERCALL_INTERCEPT");
                 self.handle_hypercall_intercept(exit)?;
             }
             HvMessageType::HvMessageTypeX64ApicEoi => {
@@ -1389,6 +1390,14 @@ impl MshvProcessor<'_> {
 
     fn handle_hypercall_intercept(&mut self, message: &HvMessage) -> Result<(), VpHaltReason> {
         let info = message.as_message::<hvdef::HvX64HypercallInterceptMessage>();
+        tracing::trace!(
+            vtl = info.header.execution_state.vtl(),
+            rip = format_args!("{:#x}", info.header.rip),
+            rax = format_args!("{:#x}", info.rax),
+            rcx = format_args!("{:#x}", info.rcx),
+            rdx = format_args!("{:#x}", info.rdx),
+            "HYPERCALL_INTERCEPT"
+        );
         let is_64bit =
             info.header.execution_state.cr0_pe() && info.header.execution_state.efer_lma();
         let mut handler = MshvHypercallHandler {
@@ -1798,6 +1807,8 @@ impl MshvHypercallHandler<'_> {
         [
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
+            hv1_hypercall::HvPostMessageDirect,
+            hv1_hypercall::HvSignalEventDirect,
             hv1_hypercall::HvRetargetDeviceInterrupt,
             hv1_hypercall::HvGetVpIndexFromApicId,
             hv1_hypercall::HvX64StartVirtualProcessor,
@@ -1808,6 +1819,96 @@ impl MshvHypercallHandler<'_> {
             hv1_hypercall::HvX64TranslateVirtualAddressEx,
         ],
     );
+
+    fn validate_direct_synic_target(
+        &self,
+        partition_id: u64,
+        target_vtl: Vtl,
+        vp: u32,
+        sint: u8,
+    ) -> hvdef::HvResult<()> {
+        if self.isolated || self.partition.vtl_mask == 1 {
+            return Err(hvdef::HvError::InvalidHypercallCode);
+        }
+        crate::vtl::direct_synic_target(
+            partition_id,
+            vp,
+            self.caller_vp.index(),
+            self.vtl,
+            target_vtl,
+            self.partition.vtl_mask,
+            sint,
+        )
+        .inspect_err(|error| {
+            tracelimit::warn_ratelimited!(
+                partition_id, vp, ?target_vtl, sint, ?error,
+                caller_vtl = ?self.vtl,
+                "invalid native direct SynIC target"
+            );
+        })
+    }
+}
+
+impl hv1_hypercall::PostMessageDirect for MshvHypercallHandler<'_> {
+    fn post_message_direct(
+        &mut self,
+        partition_id: u64,
+        target_vtl: Vtl,
+        vp: u32,
+        sint: u8,
+        message: &HvMessage,
+    ) -> hvdef::HvResult<()> {
+        self.validate_direct_synic_target(partition_id, target_vtl, vp, sint)?;
+        if usize::from(message.header.len) > message.payload_buffer.len() {
+            tracelimit::warn_ratelimited!(
+                len = message.header.len,
+                "invalid native direct SynIC message length"
+            );
+            return Err(hvdef::HvError::InvalidParameter);
+        }
+        self.partition
+            .post_message_direct(target_vtl.into(), self.caller_vp.index(), sint, message)
+            .map_err(|error| {
+                let error = VtlError::from(crate::KernelError::from(error));
+                tracelimit::warn_ratelimited!(
+                    ?target_vtl,
+                    sint,
+                    ?error,
+                    "native direct SynIC message failed"
+                );
+                error.guest_error()
+            })
+    }
+}
+
+impl hv1_hypercall::SignalEventDirect for MshvHypercallHandler<'_> {
+    fn signal_event_direct(
+        &mut self,
+        partition_id: u64,
+        target_vtl: Vtl,
+        vp: u32,
+        sint: u8,
+        flag: u16,
+    ) -> hvdef::HvResult<hvdef::hypercall::SignalEventDirectOutput> {
+        self.validate_direct_synic_target(partition_id, target_vtl, vp, sint)?;
+        if sint == 0 {
+            tracelimit::warn_ratelimited!("invalid zero SINT for native direct SynIC event");
+            return Err(hvdef::HvError::InvalidParameter);
+        }
+        self.partition
+            .signal_event_direct(target_vtl.into(), self.caller_vp.index(), sint, flag)
+            .map_err(|error| {
+                let error = VtlError::from(crate::KernelError::from(error));
+                tracelimit::warn_ratelimited!(
+                    ?target_vtl,
+                    sint,
+                    flag,
+                    ?error,
+                    "native direct SynIC event failed"
+                );
+                error.guest_error()
+            })
+    }
 }
 
 impl hv1_hypercall::TranslateVirtualAddressX64 for MshvHypercallHandler<'_> {
@@ -2465,19 +2566,23 @@ mod tests {
         assert!(!legacy.start_virtual_processor());
         assert!(!legacy.install_intercept());
         assert!(!legacy.management_vtl_synic_support());
+        assert!(!legacy.post_messages());
 
         let guest_vsm = nonisolated_synthetic_features(3);
         assert!(guest_vsm.access_vsm());
         assert!(guest_vsm.start_virtual_processor());
         assert!(guest_vsm.install_intercept());
         assert!(!guest_vsm.management_vtl_synic_support());
+        assert!(!guest_vsm.post_messages());
 
         let openhcl = nonisolated_synthetic_features(5);
         assert!(!openhcl.access_vsm());
         assert!(openhcl.start_virtual_processor());
         assert!(openhcl.install_intercept());
         assert!(openhcl.management_vtl_synic_support());
+        assert!(openhcl.post_messages());
         assert_ne!(u64::from(openhcl) & (1 << 48), 0);
+        assert!(nonisolated_synthetic_features(7).post_messages());
 
         let parent_managed = nonisolated_synthetic_features(0x8001);
         assert!(!parent_managed.access_vsm());

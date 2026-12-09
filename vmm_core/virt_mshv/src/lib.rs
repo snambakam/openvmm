@@ -679,7 +679,13 @@ impl MshvPartitionInner {
     /// interface. This is used instead of the `mshv-ioctls` method because
     /// that method is only available on x86.
     // TODO: upstream an arch-independent version to mshv-ioctls.
-    fn signal_event_direct(&self, vtl: u8, vp: u32, sint: u8, flag: u16) -> Result<(), MshvError> {
+    fn signal_event_direct(
+        &self,
+        vtl: u8,
+        vp: u32,
+        sint: u8,
+        flag: u16,
+    ) -> Result<hvdef::hypercall::SignalEventDirectOutput, MshvError> {
         use mshv_bindings::mshv_root_hvcall;
         use zerocopy::FromZeros;
 
@@ -700,7 +706,8 @@ impl MshvPartitionInner {
             out_ptr: std::ptr::addr_of_mut!(output) as u64,
             ..Default::default()
         };
-        self.vmfd.hvcall(&mut args)
+        self.vmfd.hvcall(&mut args)?;
+        Ok(output)
     }
 }
 
@@ -1768,7 +1775,7 @@ impl GuestEventPort for MshvGuestEventPort {
                     .signal_event_direct(vtl, vp.index(), sint, flag)
                     .map_err(KernelError::from)
                 {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(
                         err @ KernelError::Hypercall {
                             error: HvError::InvalidSynicState,
