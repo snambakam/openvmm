@@ -95,8 +95,7 @@ collect_dirty()
     +-- Choose update mode:
     |   (a) force_full: read entire VRAM, mark all tiles dirty
     |   (b) got_device_dirty: O(1) swap prev_fb/cur_fb, read only dirty scanlines
-    |   (c) device_dirty_seen but empty channel: nothing changed, skip entirely
-    |   (d) no device support: read entire VRAM, tile-diff against prev_fb
+    |   (c) no device dirty rects: read entire VRAM, tile-diff against prev_fb
     |
     +-- merge_dirty_rects(): bitmap --> merged Rect list
     |   Pass 1: merge horizontally adjacent tiles into row spans
@@ -170,11 +169,13 @@ Key operations:
 - `set_tile(tx, ty)`: direct bit-set by tile coords (used by tile_diff)
 - `or_from(other)`: accumulate from another bitmap (for multi-client)
 
-### Idle Desktop Optimization
+### Missing Dirty Notifications
 
-Once device dirty rects have been received at least once (`device_dirty_seen`),
-subsequent empty cycles skip the VRAM read entirely. This reduces an idle
-1080p desktop from 8MB/frame/client to 0 bytes.
+An empty device dirty channel does not guarantee unchanged VRAM. A guest may
+continue writing the framebuffer without sending dirty notifications. Cycles
+without notifications therefore fall back to a full VRAM read and tile diff,
+even after earlier device dirty rects. This prevents a stale display that only
+updates when the client explicitly requests a full refresh.
 
 ## Multi-Client Architecture
 
@@ -231,7 +232,7 @@ Each client has independent:
 - Zlib compression stream (RFB requires continuous stream per connection)
 - Framebuffer snapshots (cur_fb, prev_fb) for tile diff
 - Encoding capabilities (zlib, cursor, desktop resize, QEMU extended keys)
-- Update state (force_full, ready_for_update, device_dirty_seen)
+- Update state (force_full, ready_for_update)
 
 Shared across clients:
 - Framebuffer VRAM (read-only via `SharedView`, `Mutex` for channel polling)
@@ -304,8 +305,7 @@ non-ASCII characters, and client compatibility notes.
 
 | Scenario                   | VRAM reads    | CPU work                       |
 |----------------------------|---------------|--------------------------------|
-| Idle desktop, device dirty | 0 bytes/cycle | Channel drain only             |
-| Idle desktop, tile diff    | 8MB/cycle     | memcmp 8160 tiles              |
+| Idle desktop, no dirty rects | 8MB/cycle   | memcmp 8160 tiles              |
 | Small update, device dirty | ~1KB/cycle    | Partial scanline read + encode |
 | Full screen, zlib          | 8MB/cycle     | Full read + zlib compress      |
 | Full screen, raw           | 8MB/cycle     | Full read + memcpy             |

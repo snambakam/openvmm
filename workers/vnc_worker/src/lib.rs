@@ -240,12 +240,11 @@ impl<T: Listener> MultiClientServer<T> {
                     Ok(rects) => Event::DirtyRects(rects),
                     Err(_) => {
                         // Upstream dirty channel closed (video device reset
-                        // or teardown). Drop it so clients fall back to tile
-                        // diff instead of freezing with device_dirty_seen.
+                        // or teardown). Stop polling it.
                         tracing::warn!("device dirty channel closed, falling back to tile diff");
                         self.dirty_recv = None;
                         // Close all per-client dirty senders so clients
-                        // detect the closure and reset device_dirty_seen.
+                        // detect the closure and stop polling them.
                         self.dirty_senders.clear();
                         continue;
                     }
@@ -307,7 +306,7 @@ impl<T: Listener> MultiClientServer<T> {
                 Event::DirtyRects(rects) => {
                     if !device_dirty_seen {
                         device_dirty_seen = true;
-                        tracing::info!("device dirty rects active, preferring over tile diff");
+                        tracing::info!("device dirty rects active");
                     }
                     // Broadcast to all connected clients. Arc avoids cloning
                     // the rect Vec for each client (only ref-count bump).

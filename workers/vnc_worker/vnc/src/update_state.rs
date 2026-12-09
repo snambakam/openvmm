@@ -50,10 +50,6 @@ pub(crate) struct UpdateState {
     merged_rects: Vec<Rect>,
     width: u16,
     height: u16,
-    /// Set once device dirty rects have been received. When true, an empty
-    /// dirty channel means "nothing changed" and we skip the expensive full
-    /// VRAM read and tile diff that would otherwise run every 30ms.
-    device_dirty_seen: bool,
 }
 
 impl UpdateState {
@@ -65,7 +61,6 @@ impl UpdateState {
             merged_rects: Vec::new(),
             width: 0,
             height: 0,
-            device_dirty_seen: false,
         }
     }
 
@@ -107,23 +102,13 @@ impl UpdateState {
                     }
                     Err(async_channel::TryRecvError::Empty) => break,
                     Err(async_channel::TryRecvError::Closed) => {
-                        // Channel closed (upstream video device reset or
-                        // coordinator dropped senders). Reset to tile diff
-                        // and stop polling the dead channel.
-                        if self.device_dirty_seen {
-                            tracing::info!("dirty channel closed, falling back to tile diff");
-                            self.device_dirty_seen = false;
-                        }
+                        tracing::info!("dirty channel closed, falling back to tile diff");
                         *dirty_recv = None;
                         break;
                     }
                 }
             }
         }
-        if got_device_dirty {
-            self.device_dirty_seen = true;
-        }
-
         // If the coordinator flagged that it dropped a dirty broadcast
         // because our channel was full, force a full refresh to prevent
         // permanently stale regions.
@@ -155,13 +140,8 @@ impl UpdateState {
                 }
             }
             DirtySource::Device
-        } else if self.device_dirty_seen {
-            // Device supports dirty rects but sent nothing this cycle --
-            // nothing changed. Skip the 8MB VRAM read entirely.
-            self.merged_rects.clear();
-            DirtySource::Device
         } else {
-            // No device dirty support: full read + tile diff (hyperv_fb fallback).
+            // Dirty notifications can stop while the guest still writes VRAM.
             self.read_full_framebuffer(fb);
             self.tile_diff();
             self.pending_dirty.merge_into(&mut self.merged_rects);
@@ -380,10 +360,19 @@ mod tests {
         let _ = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
         state.commit();
 
-        // Third cycle: device dirty was seen, so empty channel means
-        // "nothing changed" — skips the 8MB VRAM read entirely.
+        // A guest may keep writing VRAM without sending dirty notifications.
+        fb.set(20, 20, 0xBBBBBBBB);
         let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
-        assert_eq!(result.source, DirtySource::Device);
+        assert_eq!(result.source, DirtySource::Diff);
+        assert_eq!(result.rects.len(), 1);
+        let r = &result.rects[0];
+        assert!(r.x <= 20 && r.x + r.w > 20);
+        assert!(r.y <= 20 && r.y + r.h > 20);
+        assert_eq!(state.cur_fb[5 * 32 + 5], 0xAAAAAAAA);
+        assert_eq!(state.cur_fb[20 * 32 + 20], 0xBBBBBBBB);
+        state.commit();
+
+        let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
         assert!(
             result.rects.is_empty(),
             "idle cycle should produce no dirty rects"
