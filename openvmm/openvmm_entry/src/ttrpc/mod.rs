@@ -1935,6 +1935,10 @@ impl VmService {
                 tracing::info!(code, "exiting on guest power event");
                 return Some(code);
             }
+            VmControllerEvent::RecreateRequested => {
+                tracing::error!("VM recreation is only supported by the single-process CLI");
+                return Some(1);
+            }
             VmControllerEvent::WorkerStopped { error } => {
                 if let Some(err) = &error {
                     tracing::error!(error = %err, "VM worker stopped with error");

@@ -481,7 +481,7 @@ where
 pub(crate) async fn run_repl(
     driver: &DefaultDriver,
     resources: ReplResources,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<crate::RunOutcome> {
     let ReplResources {
         vm_rpc,
         vm_controller,
@@ -843,6 +843,7 @@ pub(crate) async fn run_repl(
                         tracing::info!(reason = reason.as_str(), "guest halted");
                     }
                     VmControllerEvent::ExitRequested { code } => break code,
+                    VmControllerEvent::RecreateRequested => return Ok(crate::RunOutcome::Recreate),
                 }
                 continue;
             }
@@ -1631,7 +1632,7 @@ pub(crate) async fn run_repl(
         }
     };
 
-    Ok(exit_request)
+    Ok(crate::RunOutcome::Exit(exit_request))
 }
 
 // -- Rustyline helpers --

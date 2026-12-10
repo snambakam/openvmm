@@ -107,6 +107,8 @@ pub enum VmControllerEvent {
     /// The controller requests that the process exit with this code, because the
     /// guest drove a power event the user opted into exiting on.
     ExitRequested { code: i32 },
+    /// Replace the single-process CLI VMM with a fresh instance.
+    RecreateRequested,
 }
 
 /// Owns exclusive VM resources and services RPCs from the REPL.
@@ -317,6 +319,25 @@ impl VmController {
                                 );
                                 event_send
                                     .send(VmControllerEvent::GuestHalt(format!("{reason:?}")));
+                            }
+                        }
+                        GuestPowerAction::Recreate => {
+                            // Stop device work before the process closes the partition
+                            // and storage handles. Do not enter worker teardown here.
+                            match self.vm_rpc.call(VmRpc::Pause, ()).await {
+                                Ok(_) => {
+                                    tracing::info!("requesting full VM recreation on guest reset");
+                                    event_send.send(VmControllerEvent::RecreateRequested);
+                                    return;
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        error = &err as &dyn std::error::Error,
+                                        "failed to pause VM for recreation; keeping it stopped"
+                                    );
+                                    event_send
+                                        .send(VmControllerEvent::GuestHalt(format!("{reason:?}")));
+                                }
                             }
                         }
                         GuestPowerAction::Halt => {

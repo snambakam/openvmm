@@ -1167,8 +1167,9 @@ flags:
     pub openhcl_dump_path: Option<PathBuf>,
 
     /// what to do when the guest requests a reset: reset it (default), halt the
-    /// VM for inspection, or exit the VMM process (use `exit:<code>` to set the
-    /// exit status)
+    /// VM for inspection, exit the VMM process (use `exit:<code>` to set the
+    /// exit status), or recreate the VM by re-executing OpenVMM (Linux,
+    /// --single-process only; requires reusable storage and fixed NIC MACs)
     #[clap(long, value_name = "ACTION", default_value = "reset", value_parser = parse_guest_power_action)]
     pub guest_reset_action: GuestPowerAction,
 
@@ -1575,6 +1576,81 @@ impl Options {
         Ok(())
     }
 
+    /// Validate that re-executing the CLI can safely reopen the same VM resources.
+    pub fn validate_recreation_options(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            ![
+                self.guest_shutdown_action,
+                self.guest_crash_action,
+                self.guest_watchdog_action,
+            ]
+            .contains(&GuestPowerAction::Recreate),
+            "recreate is only supported for --guest-reset-action"
+        );
+        if self.guest_reset_action != GuestPowerAction::Recreate {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            cfg!(target_os = "linux") && self.single_process,
+            "--guest-reset-action recreate requires Linux --single-process"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_none()
+                && self.rpc.is_none()
+                && self.ttrpc.is_none()
+                && self.grpc.is_none()
+                && self.relay_console_path.is_none()
+                && self.log_file.is_none(),
+            "VM recreation does not support snapshot restore, RPC/relay mode, or --log-file; redirect stdout/stderr instead"
+        );
+        anyhow::ensure!(
+            self.net
+                .iter()
+                .chain(&self.virtio_net)
+                .chain(&self.mana)
+                .all(|nic| nic.mac_address.is_some()),
+            "VM recreation requires an explicit mac=<address> on every NIC"
+        );
+        anyhow::ensure!(
+            self.smbios
+                .iter()
+                .all(|smbios| !matches!(smbios.system.uuid, Some(SmbiosUuid::Random))),
+            "VM recreation does not support --smbios type=1,uuid=random"
+        );
+        for disk in self
+            .disk
+            .iter()
+            .chain(&self.nvme)
+            .chain(&self.virtio_blk)
+            .map(|disk| &disk.kind)
+            .chain(self.ide.iter().map(|disk| &disk.kind))
+            .chain(self.floppy.iter().map(|disk| &disk.kind))
+        {
+            disk.validate_recreation()?;
+        }
+        anyhow::ensure!(
+            (self.tpm.is_none() && !self.vtl2) || self.vmgs.is_some(),
+            "VM recreation with a TPM or VTL2 requires persistent --vmgs storage"
+        );
+        anyhow::ensure!(
+            self.tpm.is_none() || !self.vtl2 || self.igvm_agent.is_some(),
+            "VM recreation with a VTL2 TPM requires --igvm-agent for persistent TPM secrets"
+        );
+        if let Some(vmgs) = &self.vmgs {
+            anyhow::ensure!(
+                matches!(
+                    vmgs.kind,
+                    DiskCliKind::File {
+                        create_with_len: None,
+                        ..
+                    }
+                ) && matches!(vmgs.provision, ProvisionCondition::OnEmpty),
+                "VM recreation requires an existing file-backed VMGS without create, fmt, or fmt-on-fail"
+            );
+        }
+        Ok(())
+    }
+
     /// Validates isolation-specific command-line option combinations.
     pub fn validate_isolation_options(&self) -> anyhow::Result<()> {
         if self.snp_restricted_injection && !matches!(self.isolation, Some(IsolationCli::Snp)) {
@@ -1729,12 +1805,13 @@ impl FromStr for FsArgsWithOptions {
 }
 
 /// What the VMM does on a guest power event (reset, power-off/hibernate,
-/// triple-fault, or watchdog timeout). Parsed from `reset`, `halt`, `exit`, or
-/// `exit:<code>`; a bare `exit` uses status 0.
+/// triple-fault, or watchdog timeout). A bare `exit` uses status 0.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GuestPowerAction {
     /// Restart the guest.
     Reset,
+    /// Cold-start the CLI VM by replacing the Linux single-process VMM.
+    Recreate,
     /// Stop the VM but keep the VMM process, so it can be inspected or
     /// restarted from the REPL.
     Halt,
@@ -1742,11 +1819,12 @@ pub enum GuestPowerAction {
     Exit(u8),
 }
 
-/// Parse a [`GuestPowerAction`] from `reset`, `halt`, `exit`, or `exit:<code>`.
+/// Parse a [`GuestPowerAction`] from `reset`, `recreate`, `halt`, `exit`, or `exit:<code>`.
 /// A bare `exit` exits with status 0; `exit:<code>` exits with `<code>` (0-255).
 fn parse_guest_power_action(s: &str) -> Result<GuestPowerAction, String> {
     match s {
         "reset" => Ok(GuestPowerAction::Reset),
+        "recreate" => Ok(GuestPowerAction::Recreate),
         "halt" => Ok(GuestPowerAction::Halt),
         "exit" => Ok(GuestPowerAction::Exit(0)),
         _ => match s.strip_prefix("exit:") {
@@ -1755,7 +1833,7 @@ fn parse_guest_power_action(s: &str) -> Result<GuestPowerAction, String> {
                 .map(GuestPowerAction::Exit)
                 .map_err(|err| format!("invalid exit code '{code}' (expected 0-255): {err}")),
             None => Err(format!(
-                "expected reset, halt, exit, or exit:<code>, got '{s}'"
+                "expected reset, recreate, halt, exit, or exit:<code>, got '{s}'"
             )),
         },
     }
@@ -2230,6 +2308,35 @@ pub enum DiskCliKind {
         delay_ms: u64,
         disk: Box<DiskCliKind>,
     },
+}
+
+impl DiskCliKind {
+    fn validate_recreation(&self) -> anyhow::Result<()> {
+        match self {
+            Self::File {
+                create_with_len, ..
+            }
+            | Self::Sqlite {
+                create_with_len, ..
+            } => anyhow::ensure!(
+                create_with_len.is_none(),
+                "VM recreation does not support disk create options; create storage once before launching"
+            ),
+            Self::SqliteDiff { create, disk, .. } => {
+                anyhow::ensure!(!create, "VM recreation does not support sqldiff create");
+                disk.validate_recreation()?;
+            }
+            Self::Memory(_) | Self::MemoryDiff(_) => {
+                anyhow::bail!("VM recreation does not support volatile memory disks")
+            }
+            Self::AutoCacheSqlite { disk, .. }
+            | Self::PersistentReservationsWrapper(disk)
+            | Self::Crypt { disk, .. }
+            | Self::DelayDiskWrapper { disk, .. } => disk.validate_recreation()?,
+            Self::Blob { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
@@ -4275,19 +4382,41 @@ mod tests {
 
     #[test]
     fn igvm_agent_is_opt_in_and_requires_loopback_vtl2() {
-        assert!(Options::try_parse_from(["openvmm"]).unwrap().igvm_agent.is_none());
+        assert!(
+            Options::try_parse_from(["openvmm"])
+                .unwrap()
+                .igvm_agent
+                .is_none()
+        );
         for endpoint in ["127.0.0.1:50013", "[::1]:50013"] {
-            let options = Options::try_parse_from([
-                "openvmm", "--hv", "--vtl2", "--igvm-agent", endpoint,
-            ]).unwrap();
-            assert_eq!(options.igvm_agent.unwrap(), endpoint.parse::<SocketAddr>().unwrap());
+            let options =
+                Options::try_parse_from(["openvmm", "--hv", "--vtl2", "--igvm-agent", endpoint])
+                    .unwrap();
+            assert_eq!(
+                options.igvm_agent.unwrap(),
+                endpoint.parse::<SocketAddr>().unwrap()
+            );
         }
         for args in [
             vec!["openvmm", "--igvm-agent", "127.0.0.1:50013"],
             vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "0.0.0.0:50013"],
-            vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "192.0.2.1:50013"],
-            vec!["openvmm", "--hv", "--vtl2", "--igvm-agent", "127.0.0.1:50013",
-                 "--vmgs", "mem:VMGS_DEFAULT", "--test-gsp-by-id"],
+            vec![
+                "openvmm",
+                "--hv",
+                "--vtl2",
+                "--igvm-agent",
+                "192.0.2.1:50013",
+            ],
+            vec![
+                "openvmm",
+                "--hv",
+                "--vtl2",
+                "--igvm-agent",
+                "127.0.0.1:50013",
+                "--vmgs",
+                "mem:VMGS_DEFAULT",
+                "--test-gsp-by-id",
+            ],
         ] {
             assert!(Options::try_parse_from(args).is_err());
         }
@@ -6607,6 +6736,80 @@ mod tests {
 
         // --guest-watchdog-action requires the watchdog device (--guest-watchdog).
         assert!(Options::try_parse_from(["openvmm", "--guest-watchdog-action", "halt"]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_recreation_rejects_non_reusable_configuration() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "openvmm",
+                    "--single-process",
+                    "--guest-reset-action",
+                    "recreate",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+            .unwrap()
+        };
+        let valid = parse(&[
+            "--disk",
+            "file:windows.vhdx,uh",
+            "--vmgs",
+            "file:windows.vmgs",
+            "--net",
+            "mac=00-15-5d-f5-2e-bd:uh:consomme",
+            "--smbios",
+            "type=1,uuid=00000000-0000-0000-0000-000000000001",
+            "--hv",
+            "--vtl2",
+            "--tpm",
+            "--igvm-agent",
+            "127.0.0.1:50013",
+        ]);
+        valid.validate_recreation_options().unwrap();
+
+        for (extra, expected) in [
+            (vec!["--net", "uh:consomme"], "mac="),
+            (vec!["--smbios", "type=1,uuid=random"], "uuid=random"),
+            (vec!["--disk", "file:windows.vhdx;create=1M"], "create"),
+            (vec!["--nvme", "prwrap:file:disk;create=1M"], "create"),
+            (vec!["--pcat", "--ide", "sql:disk;create=1M"], "create"),
+            (vec!["--pcat", "--floppy", "file:disk;create=1M"], "create"),
+            (vec!["--virtio-blk", "memdiff:file:disk"], "volatile"),
+            (vec!["--disk", "sqldiff:diff;create:file:disk"], "create"),
+            (vec!["--vmgs", "file:windows.vmgs,fmt"], "VMGS"),
+            (vec!["--vmgs", "file:windows.vmgs,fmt-on-fail"], "VMGS"),
+            (vec!["--vmgs", "mem:4M"], "VMGS"),
+            (vec!["--tpm"], "--vmgs"),
+            (vec!["--hv", "--vtl2"], "--vmgs"),
+            (
+                vec!["--hv", "--vtl2", "--tpm", "--vmgs", "file:windows.vmgs"],
+                "--igvm-agent",
+            ),
+            (vec!["--restore-snapshot", "snapshot"], "snapshot"),
+            (vec!["--log-file", "worker.log"], "--log-file"),
+            (vec!["--rpc", "path=vm.sock"], "RPC"),
+            (
+                vec!["--guest-shutdown-action", "recreate"],
+                "only supported",
+            ),
+        ] {
+            let err = parse(&extra).validate_recreation_options().unwrap_err();
+            assert!(err.to_string().contains(expected), "{extra:?}: {err}");
+        }
+
+        let mut opt = parse(&[]);
+        opt.single_process = false;
+        assert!(opt.validate_recreation_options().is_err());
+
+        // Existing actions still accept volatile storage and generated NIC MACs.
+        opt.guest_reset_action = GuestPowerAction::Reset;
+        opt.disk.push("mem:1M".parse().unwrap());
+        opt.net.push("consomme".parse().unwrap());
+        opt.validate_recreation_options().unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -12,6 +12,7 @@ mod crash_dump;
 mod kvp;
 mod meshworker;
 mod pidfile;
+mod recreate;
 mod repl;
 mod serial_io;
 mod storage_builder;
@@ -162,7 +163,13 @@ pub fn openvmm_main() {
     let orig_termios = io::stderr().is_terminal().then(term::get_termios);
 
     let mut pidfile_guard: Option<pidfile::Pidfile> = None;
-    let exit_code = match do_main(&mut pidfile_guard) {
+    let restore_terminal = || {
+        #[cfg(unix)]
+        if let Some(orig_termios) = orig_termios {
+            term::set_termios(orig_termios);
+        }
+    };
+    let exit_code = match do_main(&mut pidfile_guard, restore_terminal) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("fatal error: {:?}", err);
@@ -171,10 +178,7 @@ pub fn openvmm_main() {
     };
 
     // Restore the terminal to its initial state.
-    #[cfg(unix)]
-    if let Some(orig_termios) = orig_termios {
-        term::set_termios(orig_termios);
-    }
+    restore_terminal();
 
     // Clean up the pidfile before terminating, since
     // pal::process::terminate skips destructors.
@@ -187,6 +191,12 @@ pub fn openvmm_main() {
     // Do flush stdout, though, since there may be buffered data.
     let _ = io::stdout().flush();
     pal::process::terminate(exit_code);
+}
+
+#[derive(Debug)]
+pub(crate) enum RunOutcome {
+    Exit(i32),
+    Recreate,
 }
 
 #[derive(Default)]
@@ -2829,7 +2839,10 @@ fn prepare_snapshot_restore(
     Ok((shared_memory_fd, state_msg))
 }
 
-fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
+fn do_main(
+    pidfile_guard: &mut Option<pidfile::Pidfile>,
+    restore_terminal: impl Fn(),
+) -> anyhow::Result<i32> {
     #[cfg(windows)]
     pal::windows::disable_hard_error_dialog();
 
@@ -2841,6 +2854,7 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
     meshworker::run_vmm_mesh_host()?;
 
     let opt = cli_args::parse_options();
+    opt.validate_recreation_options()?;
 
     // Print the version number. This comes after argument parsing to not interfere
     // with --version and --help.
@@ -2912,7 +2926,34 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
         }
     }
 
-    DefaultPool::run_with(async |driver| run_control(&driver, opt).await)
+    if opt.guest_reset_action == cli_args::GuestPowerAction::Recreate {
+        let mut pool = DefaultPool::new();
+        let driver = pool.driver();
+        // Keep the pool alive until exec: joining parked native VP tasks during
+        // teardown can deadlock. Linux exec closes CLOEXEC handles and removes
+        // all old threads and mappings before starting the next instance.
+        match pool.run_until(run_control(&driver, opt))? {
+            RunOutcome::Exit(code) => return Ok(code),
+            RunOutcome::Recreate => {
+                restore_terminal();
+                drop(pidfile_guard.take());
+                if let Err(err) = io::stdout().flush() {
+                    eprintln!("fatal error: failed to flush stdout before VM recreation: {err}");
+                    pal::process::terminate(1);
+                }
+                let err = recreate::exec();
+                eprintln!("fatal error: failed to recreate VM: {err}");
+                // Exec failure must not fall through into the same parked-VP
+                // teardown, or retry a partially failed replacement.
+                pal::process::terminate(1);
+            }
+        }
+    }
+
+    match DefaultPool::run_with(async |driver| run_control(&driver, opt).await)? {
+        RunOutcome::Exit(code) => Ok(code),
+        RunOutcome::Recreate => bail!("VM recreation was not enabled"),
+    }
 }
 
 fn new_hvsock_service_id(port: u32) -> Guid {
@@ -2924,7 +2965,7 @@ fn new_hvsock_service_id(port: u32) -> Guid {
     }
 }
 
-async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32> {
+async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<RunOutcome> {
     let mut mesh = Some(VmmMesh::new(&driver, opt.single_process)?);
     let result = run_control_inner(driver, &mut mesh, opt).await;
     // If setup failed before the mesh was handed to the controller, shut it
@@ -2939,7 +2980,7 @@ async fn run_control_inner(
     driver: &DefaultDriver,
     mesh_slot: &mut Option<VmmMesh>,
     opt: Options,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<RunOutcome> {
     let mesh = mesh_slot.as_ref().unwrap();
     let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
 
@@ -3185,8 +3226,8 @@ async fn run_control_inner(
     controller_task.await;
     drop(serial_driver);
 
-    // run_repl returns the exit status: the code the guest drove via an opt-in
-    // exit (VmControllerEvent::ExitRequested), or 0 when the VM stopped normally.
+    // The typed outcome distinguishes a requested cold start from every exit
+    // status, including user-selected guest exit codes.
     repl_result
 }
 
